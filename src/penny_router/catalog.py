@@ -19,6 +19,7 @@ class Usage:
     output: int = 0
     cache_write: int = 0
     cache_read: int = 0
+    batch: bool = False  # sent through the Batches API, at half price
 
     @property
     def prompt(self) -> int:
@@ -47,7 +48,7 @@ class Model:
     def cost(self, u: Usage) -> Decimal:
         inputs = u.input + u.cache_write * CACHE_WRITE + u.cache_read * self.cache_read
         total = inputs * self.price_in + u.output * self.price_out
-        return total * self.factor(u.prompt) / MILLION
+        return total * self.factor(u.prompt) / MILLION / (2 if u.batch else 1)
 
 
 def _m(id, alias, tier, pool, price_in, price_out, cache="0.1", **kw) -> Model:
@@ -56,7 +57,8 @@ def _m(id, alias, tier, pool, price_in, price_out, cache="0.1", **kw) -> Model:
 
 _SMALL = {"context": 200_000, "max_output": 64_000}
 
-# Newest first within a tier. Models limited to approved organisations are left out.
+# Newest first within a tier. Models limited to approved organisations, or about to be retired,
+# are left out.
 MODELS: tuple[Model, ...] = (
     _m(
         "claude-haiku-5-5",
@@ -79,16 +81,6 @@ MODELS: tuple[Model, ...] = (
     _m("claude-opus-4-8", "opus-4.8", "strong", "opus-4.x", "5", "25"),
     _m("claude-opus-4-7", "opus-4.7", "strong", "opus-4.x", "5", "25"),
     _m("claude-opus-4-6", "opus-4.6", "strong", "opus-4.x", "5", "25"),
-    _m(
-        "claude-opus-4-5",
-        "opus-4.5",
-        "strong",
-        "opus-4.x",
-        "5",
-        "25",
-        retires="2027-01-22",
-        **_SMALL,
-    ),
     _m("claude-fable-5-2", "fable", "top", "fable-5.2", "8", "40", "0.025"),
     _m("claude-fable-5-1", "fable-5.1", "top", "fable-5.x", "10", "50", "0.025"),
     _m("claude-fable-5", "fable-5", "top", "fable-5.x", "10", "50"),

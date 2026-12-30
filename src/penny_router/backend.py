@@ -74,6 +74,8 @@ def classify(e: anthropic.AnthropicError, started: bool) -> CallFailed:
     if isinstance(e, anthropic.NotFoundError | anthropic.PermissionDeniedError):
         return CallFailed(f"model not usable with this key: {e.message}", "model")
     if isinstance(e, anthropic.APIStatusError):
+        if "credit balance is too low" in e.message:
+            return CallFailed("the API credit is used up, add some in the Claude Console", "fatal")
         if e.status_code == 400 and "retention" in e.message.lower():
             return CallFailed(f"model not usable with this account: {e.message}", "model")
         # Errors in the middle of a stream arrive under the status 200 the stream began with.
@@ -84,6 +86,22 @@ def classify(e: anthropic.AnthropicError, started: bool) -> CallFailed:
     if isinstance(e, anthropic.APIConnectionError):
         return CallFailed("connection failed", "busy", billed=True)
     return CallFailed(str(e), "fatal", started)
+
+
+def to_reply(m: anthropic.types.Message) -> Reply:
+    if m.stop_reason is None:
+        raise CallFailed("the answer ended early", "busy", billed=True)
+    blocks = [b.to_dict() for b in m.content]
+    for b in blocks:
+        b.pop("parsed_output", None)  # added by the SDK, not accepted back
+    u = m.usage
+    usage = Usage(
+        u.input_tokens,
+        u.output_tokens,
+        u.cache_creation_input_tokens or 0,
+        u.cache_read_input_tokens or 0,
+    )
+    return Reply(blocks, m.stop_reason, usage)
 
 
 class AnthropicBackend:
@@ -147,16 +165,4 @@ class AnthropicBackend:
             raise classify(e, started) from e
         except Exception as e:  # a garbled reply, which the SDK reports in many ways
             raise CallFailed(f"unreadable reply: {e!r:.200}", "busy", billed=True) from e
-        if m.stop_reason is None:
-            raise CallFailed("the answer ended early", "busy", billed=True)
-        blocks = [b.to_dict() for b in m.content]
-        for b in blocks:
-            b.pop("parsed_output", None)  # added by the SDK, not accepted back
-        u = m.usage
-        usage = Usage(
-            u.input_tokens,
-            u.output_tokens,
-            u.cache_creation_input_tokens or 0,
-            u.cache_read_input_tokens or 0,
-        )
-        return Reply(blocks, m.stop_reason, usage)
+        return to_reply(m)
