@@ -46,6 +46,7 @@ class Task:
     level: int = 0  # above 0 when it repeats a rejected task
     effort: str = "medium"
     twice: bool = False  # accept only an answer that two independent attempts agree on
+    compare: tuple[str, ...] = ()  # for JSON: the keys that must agree, all if empty
 
 
 @dataclass
@@ -317,7 +318,7 @@ class Engine:
             problem = a.problem
             disputed = False
             if not problem and task.twice:
-                forms = [same_form(t.text) for t in tries]
+                forms = [same_form(t.text, task.compare) for t in tries]
                 disputed = not any(f in [*seen, *forms[:i]] for i, f in enumerate(forms))
                 seen += forms
                 if disputed:

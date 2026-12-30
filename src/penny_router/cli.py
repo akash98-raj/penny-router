@@ -405,7 +405,7 @@ def parser() -> argparse.ArgumentParser:
     ):
         c = sub.add_parser(name, help=text)
         c.add_argument("--budget", type=dollars, help="stop at this many USD (default: no limit)")
-        c.add_argument("--per-lane", type=int, default=5, choices=range(1, 51), metavar="1-50",
+        c.add_argument("--per-lane", type=int, default=10, choices=range(1, 51), metavar="1-50",
                        help="workers at once per rate-limit lane")  # fmt: skip
         c.add_argument("--root", default=".", help="folder the models may read")
         if name == "probe":

@@ -36,9 +36,16 @@ FINAL_TOKENS = 4_000  # money for an answer this long is kept back while workers
 MARK = re.compile(r"\{\{([^{}\n]{1,400})\}\}")
 PARTIAL = re.compile(r"\{(\{[^{}\n]{0,400}\}?)?$")
 TIGHT = "\n[cut: the budget is nearly used]"
+NOT_LAST = "not run: this was the last reply"
 LAST = (
     "[Note from the app: there is room for one more reply and no more tool calls. Give the user "
     "your complete final answer now, from what you have, and say what is missing or unchecked.]"
+)
+LAST_WRITES = (
+    "[Note from the app: there is room for one more reply. Give the user your complete final "
+    "answer now, from what you have, and say what is missing or unchecked. In it, also call "
+    "write_file or edit_file for every file the user asked for that is not saved yet. Nothing else "
+    "will run, and you will not see the results; the app shows the user what was saved.]"
 )
 
 _SYSTEM = """You are the coordinator of a terminal assistant that aims to spend as little as \
@@ -70,7 +77,8 @@ that usually fails. The app corrects a choice only when many past results contra
 - Set `model` only if the user asks for a specific one.
 - Let the app verify, not yourself. Add a `check` for the form, and tests for code. For short \
 answers that can be right or wrong (labels, numbers, extracted values) also set `twice`: that \
-costs far less than a second look by you. Failures are retried on stronger models before you see \
+costs far less than a second look by you; name the exact fields in `compare`. \
+Failures are retried on stronger models before you see \
 anything. Do not re-read files or send work out again only to be sure; if one answer looks wrong, \
 look at that one.
 - To give the user results word for word, write {{id}} on its own line: the app inserts them \
@@ -160,6 +168,14 @@ DELEGATE: dict[str, Any] = {
                             "type": "boolean",
                             "description": "Two attempts work independently. The answer is "
                             "accepted only if they agree, otherwise a stronger model decides.",
+                        },
+                        "compare": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Needed with `twice` for JSON answers: the keys whose "
+                            "values must be equal in both. Only exact values such as numbers, ISO "
+                            "dates and labels; never free text, which always differs and would "
+                            "send every task to a dearer model.",
                         },
                         "model": {"type": "string", "description": "A specific model alias"},
                         "kind": {"type": "string", "enum": list(KINDS)},
@@ -265,7 +281,16 @@ def _task(
     check = parse_check(t["check"], files, run_code) if t.get("check") else None
     prompt = f"{shared}\n\n{t['prompt']}".strip()
     twice = t.get("twice") is True
-    return Task(t["id"], prompt, tier, model, attached, kind, check, level, twice=twice)
+    compare = t.get("compare") or []
+    if not isinstance(compare, list) or not all(isinstance(k, str) for k in compare):
+        raise ToolError("compare must be a list of keys")
+    if twice and not compare and check and t["check"].get("type") == "json":
+        raise ToolError(
+            f"task {t['id']}: with `twice`, a JSON answer needs `compare`: the keys with exact "
+            "values that both attempts must give, without any free text"
+        )
+    return Task(t["id"], prompt, tier, model, attached, kind, check, level, twice=twice,
+                compare=tuple(compare))  # fmt: skip
 
 
 def _asks(message: dict[str, Any]) -> bool:
@@ -393,6 +418,9 @@ class Chat:
         for m in turn[1:]:
             if m["role"] != "assistant":
                 continue
+            if isinstance(m["content"], str):  # shortened before
+                texts.append(m["content"])
+                continue
             texts += [b["text"] for b in m["content"] if b["type"] == "text"]
             for b in m["content"]:
                 if b["type"] == "tool_use":
@@ -483,6 +511,7 @@ class Chat:
                 self.effort,
                 cache=True,
                 final=final,
+                may_write=writes,
             )
             answers = self._answers()
             inserter = Inserter(answers)
@@ -508,11 +537,14 @@ class Chat:
             if not reply.content:  # the API does not take an empty turn back
                 reply.content = [{"type": "text", "text": self._say("[empty answer]")}]
             self.messages.append({"role": "assistant", "content": reply.content})
-            results = await self._tools(reply)
+            results = await self._tools(reply, final)
+            if final and results:
+                return self._finish(reply, results, answers)
             if not results:
                 end = ""
                 if reply.stop_reason == "max_tokens":
-                    end = self._say("\n[cut off by the output limit]")
+                    why = "the budget is used up" if reply.cut_by_budget else "the output limit"
+                    end = self._say(f"\n[cut off: {why}]")
                 whole = Inserter(answers)
                 return whole.feed(reply.text) + whole.flush() + end
             self.on_text("\n")
@@ -526,15 +558,28 @@ class Chat:
         """Without this the model may use its last reply to say what it will do next."""
         message = self.messages[-1]
         content = message["content"]
+        last = LAST_WRITES if self.changes else LAST
         self._announced.append((message, content))
         if isinstance(content, str):
             content = [{"type": "text", "text": content}]
-        message["content"] = [*content, {"type": "text", "text": LAST}]
+        message["content"] = [*content, {"type": "text", "text": last}]
 
-    async def _tools(self, reply: Reply) -> list[dict[str, Any]]:
+    def _finish(self, reply: Reply, results: list[dict[str, Any]], answers: dict[str, str]) -> str:
+        """The last reply also saved files. What became of them is added by the app, because the
+        model does not get to see it."""
+        notes = "\n".join(r["content"] for r in results if not r["content"].startswith(NOT_LAST))
+        if reply.stop_reason == "max_tokens":
+            why = "the budget is used up" if reply.cut_by_budget else "the output limit"
+            notes = f"{notes}\n[cut off: {why}]"
+        whole = Inserter(answers)
+        text = whole.feed(reply.text) + whole.flush() + self._say(f"\n{notes.strip()}")
+        self.messages[-1]["content"] = [{"type": "text", "text": text.strip() or "[empty answer]"}]
+        return text
+
+    async def _tools(self, reply: Reply, last: bool = False) -> list[dict[str, Any]]:
         ready: dict[str, str] = {}
         used: set[str] = set()
-        if reply.stop_reason != "max_tokens":
+        if reply.stop_reason != "max_tokens" and not last:
             for b in reply.content:
                 if b["type"] != "tool_use" or b["name"] != "delegate" or self.solo:
                     continue
@@ -547,6 +592,8 @@ class Chat:
         def run(name: str, args: dict[str, Any]) -> str:
             if name in ("write_file", "edit_file") and self.changes:
                 return self._change(self.changes, name, args)
+            if last:
+                raise ToolError(NOT_LAST)
             if name != "delegate" or self.solo:
                 return self.engine.files.run(name, args)
             answer = ready[json.dumps(args)]
@@ -719,10 +766,14 @@ class Chat:
         spare = self.engine.ledger.left - self._answer_cost(size)
         per_char = input_ceiling(self.model, 1_000_000) / 1_000_000 / 2  # 2 characters per token
         room = max(0, int(spare / per_char))
-        tight = False
+        cut = 0
         for r in results:
             if len(r["content"]) > room:
                 r["content"] = r["content"][:room] + TIGHT
-                tight = True
+                cut += 1
             room = max(0, room - len(r["content"]))
+        tight = cut > 0
+        if tight:  # said by the app, because the model may forget to
+            self.engine.log(f"the budget is too small: {cut} of {len(results)} results were cut, "
+                            "so the answer is based on a part of them")  # fmt: skip
         return tight or room == 0

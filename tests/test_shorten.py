@@ -128,3 +128,19 @@ def test_thinking_is_not_sent_back_after_something_else(make, change):
             for b in m["content"] if b["type"] == "thinking"]  # fmt: skip
     # Only what came after the change is dropped: of 23 replies the one after the last note.
     assert len(kept) == {"model": 2, "solo": 2, "last note": 22, "nothing": 4}[change]
+
+
+def test_a_conversation_can_be_shortened_again_and_again(make, monkeypatch):
+    """Seen live: the second time crashed, because the old turns were plain text by then."""
+    monkeypatch.setattr("penny_router.chat.SHORTEN_AT", 0)
+    fake = BindingBackend(lambda m, r: say("ANSWER " + str(len(r.messages))))
+    chat = Chat(make(fake, "50"), find("opus"))
+
+    async def go():
+        for n in range(8):
+            await chat.ask(f"question {n}")
+
+    run(go())
+    sent = str(fake.sent[-1][1].messages)
+    assert all(sent.count(f"question {n}") == 1 for n in range(8))
+    assert sent.count("ANSWER") == 8

@@ -29,7 +29,7 @@ class Lanes:
     def __init__(
         self,
         usable: Iterable[str] | None = None,
-        per_pool: int = 5,
+        per_pool: int = 10,
         max_premium: Decimal = Decimal("1.5"),
     ) -> None:
         ids = None if usable is None else set(usable)

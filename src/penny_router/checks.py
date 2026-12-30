@@ -88,11 +88,12 @@ def value_of(text: str) -> Any:
         return inner
 
 
-def same_form(text: str) -> str:
+def same_form(text: str, keys: tuple[str, ...] = ()) -> str:
     """Equal for two answers that say the same: key order, 3 or 3.0, case and spacing aside.
 
     Quotes, emphasis and a full stop are ignored around a plain text answer only. Inside JSON they
-    belong to the value.
+    belong to the value. With `keys`, only these fields of a JSON object, or of each object in a
+    list, are compared, and "60" is 60 there: remarks are never worded the same twice.
     """
 
     def plain(x: Any) -> Any:
@@ -104,7 +105,21 @@ def same_form(text: str) -> str:
             return " ".join(x.split()).casefold()
         return float(x) if type(x) is int and abs(x) < 2**53 else x
 
+    def exact(x: Any) -> Any:
+        if not isinstance(x, dict):
+            return x
+        out = {k: x.get(k) for k in keys}
+        for k, v in out.items():
+            if isinstance(v, str):
+                with suppress(ValueError):
+                    out[k] = float(v)
+                if v in ("", "none", "null"):
+                    out[k] = None
+        return out
+
     value = plain(value_of(text))
+    if keys:
+        value = [exact(x) for x in value] if isinstance(value, list) else exact(value)
     if isinstance(value, str):
         marks = "`*\"' "
         value = re.sub(r"(?<=[\w`*\"'])\.$", "", value.strip(marks)).strip(marks)

@@ -24,6 +24,7 @@ class Request:
     effort: str = "medium"
     cache: bool = False
     final: bool = False  # no more tool calls, only an answer
+    may_write: bool = False  # but a final answer may still save files
 
 
 @dataclass
@@ -130,7 +131,7 @@ class AnthropicBackend:
         p: dict[str, Any] = {"model": model.id, "system": req.system, "messages": req.messages}
         if req.tools:
             p["tools"] = req.tools
-            if req.final:
+            if req.final and not req.may_write:
                 p["tool_choice"] = {"type": "none"}
         if model.effort:
             p["output_config"] = {"effort": req.effort}

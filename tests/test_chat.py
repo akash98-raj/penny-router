@@ -8,6 +8,7 @@ from conftest import FakeBackend, call, say
 from penny_router.backend import CallFailed, Reply
 from penny_router.budget import BudgetExceeded
 from penny_router.catalog import Usage, find
+from penny_router.changes import Changes
 from penny_router.chat import Chat, Inserter
 from penny_router.probe import CASES, probe
 
@@ -121,8 +122,8 @@ def test_reading_too_much_still_ends_in_an_answer(make, cap, workers):
 def test_notices_are_shown_once(make):
     shown = []
     chat = Chat(make(coordinator(say("[1, 2]", "max_tokens"))), find("opus"), on_text=shown.append)
-    assert run(chat.ask("go")) == "[1, 2]\n[cut off by the output limit]"
-    assert "".join(shown).strip() == "[cut off by the output limit]"  # the fake does not stream
+    assert run(chat.ask("go")) == "[1, 2]\n[cut off: the output limit]"
+    assert "".join(shown).strip() == "[cut off: the output limit]"  # the fake does not stream
 
 
 def test_shared_instructions_reach_every_worker(make):
@@ -228,3 +229,44 @@ def test_the_last_reply_is_announced_as_the_last(make, cap):
     assert fake.sent[-1][1].final
     notes = [b for b in last if "one more reply" in b.get("text", "")]
     assert len(notes) == 1
+
+
+@pytest.mark.parametrize("why", ["steps", "money"])
+def test_the_last_reply_can_still_save_files(make, tmp_path, why):
+    """Seen live: all the work was done, but there was no reply left to save it."""
+
+    def answer(m, r):
+        if not r.final:
+            reply = call("list_files", {})
+            reply.usage = Usage(30_000, 100) if why == "money" else reply.usage
+            return reply
+        assert r.may_write
+        reply = call("write_file", {"path": "out.txt", "content": "RESULT"})
+        more = call("read_file", {"path": "out.txt"}).content
+        more[0]["id"] = "other"
+        reply.content = [{"type": "text", "text": "All done."}, *reply.content, *more]
+        return reply
+
+    fake = FakeBackend(answer)
+    engine = make(fake, "0.75" if why == "money" else "50")
+    changes = Changes(engine.files, engine.learner, lambda _: "auto")
+    chat = Chat(engine, find("opus"), changes=changes)
+    text = run(chat.ask("go"))
+    assert (tmp_path / "out.txt").read_text("utf-8") == "RESULT"
+    assert text.startswith("All done.") and "saved out.txt" in text and "not run" not in text
+    assert chat.messages[-1] == {"role": "assistant", "content": [{"type": "text", "text": text}]}
+    if why == "money":
+        assert len(fake.sent) < 20
+    else:
+        run(chat.ask("next"))  # the conversation goes on
+
+
+def test_the_user_hears_that_the_budget_cut_the_input(make, tmp_path):
+    (tmp_path / "big.txt").write_text(("word " * 20 + "\n") * 1_000, "utf-8")
+    fake = FakeBackend(
+        lambda m, r: say("ok") if r.final else call("read_file", {"path": "big.txt"})
+    )
+    engine, said = make(fake, "0.25"), []
+    engine.log = said.append
+    run(Chat(engine, find("opus")).ask("go"))
+    assert any("1 of 1 results were cut" in x for x in said)
