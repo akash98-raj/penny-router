@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+import os
+import sqlite3
 
 import pytest
 from conftest import FakeBackend, call, say
 
 from penny_router.catalog import find
-from penny_router.changes import ALL, AUTO, NO, YES, Change, Changes
+from penny_router.changes import ALL, AUTO, NO, YES, Change, Changes, clean
 from penny_router.chat import Chat
 from penny_router.engine import WORKER_SYSTEM
 from penny_router.files import Files, ToolError
@@ -61,6 +63,7 @@ def test_a_declined_change_is_not_made_and_all_stops_the_questions(changes):
         c.write("a.txt", "x")
     assert not (changes.root / "a.txt").exists()
     assert c.entries()[0].state == "declined"
+    assert c._content(1)[:2] == (None, None)  # no copy of what was not changed
     c = changes(ALL)
     c.write("a.txt", "x")
     c.write("b.txt", "x")
@@ -125,6 +128,212 @@ def test_protected_and_odd_places_cannot_be_written(changes, path):
     with pytest.raises(ToolError):
         c.write(path, "x")
     assert not c.asked
+
+
+def fail(*args, **kwargs):
+    raise PermissionError(13, "in use")
+
+
+@pytest.mark.parametrize("name", ["os.replace", "shutil.copymode"])
+def test_a_write_that_fails_leaves_the_file_whole(changes, monkeypatch, name):
+    c = changes()
+    file = changes.root / "a.txt"
+    file.write_bytes(b"old")
+    monkeypatch.setattr(name, fail)
+    if name == "shutil.copymode":  # not being able to copy the permissions is no failure
+        c.write("a.txt", "new")
+        assert file.read_bytes() == b"new"
+        return
+    with pytest.raises(ToolError, match="could not write: in use"):
+        c.write("a.txt", "new")
+    assert file.read_bytes() == b"old"
+    assert c.entries()[0].state == "failed"
+    assert os.listdir(changes.root) == ["a.txt"]
+
+
+def test_an_undo_that_fails_can_be_tried_again(changes, monkeypatch):
+    c = changes()
+    file = changes.root / "a.txt"
+    file.write_bytes(b"old")
+    c.write("a.txt", "new")
+    with monkeypatch.context() as m:
+        m.setattr("os.replace", fail)
+        with pytest.raises(ToolError, match=r"could not undo a\.txt: in use"):
+            c.undo()
+    assert file.read_bytes() == b"new" and c.entries()[0].state == "applied"
+    assert os.listdir(changes.root) == ["a.txt"]
+    c.undo()
+    assert file.read_bytes() == b"old"
+
+
+def test_a_file_that_is_not_utf8_is_not_overwritten(changes):
+    c = changes()
+    file = changes.root / "a.txt"
+    file.write_bytes(b"caf\xe9")
+    with pytest.raises(ToolError, match=r"a\.txt is not UTF-8 text"):
+        c.write("a.txt", "new")
+    assert file.read_bytes() == b"caf\xe9" and not c.asked
+
+
+def test_undo_passes_over_files_changed_since(changes):
+    c = changes()
+    c.write("c.txt", "1")
+    c.write("b.txt", "1")
+    c.write("a.txt", "1")
+    c.write("a.txt", "2")
+    c.write("b.txt", "2")
+    (changes.root / "b.txt").write_text("mine")
+    (changes.root / "a.txt").write_text("1")  # like before the latest change: still skipped
+    assert c.undo() == "deleted c.txt again; skipped, as changed since: b.txt, a.txt"
+    assert (changes.root / "a.txt").read_text() == "1"
+    with pytest.raises(ToolError, match=r"changed since: b\.txt, a\.txt"):
+        c.undo()
+
+
+def test_undo_passes_over_a_file_that_may_no_longer_be_touched(changes):
+    c = changes()
+    c.write("a.txt", "1")
+    c.write("b.txt", "1")
+    (changes.root / "b.txt").write_bytes(b"\0")
+    assert c.undo() == "deleted a.txt again; skipped, as changed since: b.txt"
+
+
+def test_undo_of_one_file(changes):
+    c = changes()
+    c.write("d/a.txt", "1")
+    c.write("d/a.txt", "2")
+    c.write("b.txt", "1")
+    assert c.undo(os.path.join("d", "a.txt")) == "restored d/a.txt"
+    assert (changes.root / "d" / "a.txt").read_text() == "1"
+    assert (changes.root / "b.txt").exists()
+    with pytest.raises(ToolError, match=r"there is no change to c\.txt to undo"):
+        c.undo("c.txt")
+    (changes.root / "b.txt").write_text("mine")
+    with pytest.raises(ToolError, match=r"b\.txt was changed since"):
+        c.undo("b.txt")
+
+
+class Broken:
+    """A database that fails at one kind of statement, or at commit."""
+
+    def __init__(self, db, at):
+        self.db, self.at = db, at
+
+    def _check(self, what):
+        if what.startswith(self.at):
+            raise sqlite3.OperationalError("database or disk is full")
+
+    def execute(self, sql, *args):
+        self._check(sql)
+        return self.db.execute(sql, *args)
+
+    def commit(self):
+        self._check("COMMIT")
+        self.db.commit()
+
+    def __getattr__(self, name):
+        return getattr(self.db, name)
+
+    def __enter__(self):
+        return self.db.__enter__()
+
+    def __exit__(self, *args):
+        return self.db.__exit__(*args)
+
+
+def test_a_locked_database_stops_changes_before_the_file_is_touched(changes):
+    c = changes()
+    file = changes.root / "a.txt"
+    c.write("a.txt", "one")
+    c._db.execute("PRAGMA busy_timeout = 0")
+    other = sqlite3.connect(changes.root.parent / "changes.db")
+    other.execute("BEGIN EXCLUSIVE")
+    for act in (lambda: c.write("a.txt", "two"), lambda: c.edit("a.txt", "one", "2"), c.undo):
+        with pytest.raises(ToolError, match="could not record the change: database is locked"):
+            act()
+    assert file.read_text() == "one"
+    other.close()
+    c.undo()
+    assert not file.exists()
+
+
+@pytest.mark.parametrize("at", ["INSERT", "UPDATE", "COMMIT"])
+def test_a_database_failure_never_misreports_the_file(changes, at):
+    c = changes()
+    file = changes.root / "a.txt"
+    c.write("a.txt", "one")
+    db, c._db = c._db, Broken(c._db, at)
+    if at == "INSERT":
+        with pytest.raises(ToolError, match="could not record"):
+            c.write("a.txt", "two")
+        assert file.read_text() == "one"
+    elif at == "UPDATE":
+        with pytest.raises(ToolError, match="could not record"):
+            c.undo()
+        assert file.read_text() == "one" and not db.in_transaction
+    else:
+        assert c.undo().startswith("deleted a.txt again, but that could not be recorded")
+        assert not file.exists() and not db.in_transaction
+
+
+def test_a_failure_to_note_a_failure_or_to_learn_is_not_the_news(changes, monkeypatch):
+    c = changes()
+
+    def locked(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(c.learner, "judge", locked)
+    assert c.write("a.txt", "one", [1]) == "saved a.txt (+1 -0 lines)"
+    assert c.undo() == "deleted a.txt again"
+    monkeypatch.setattr(c, "_set", locked)
+    monkeypatch.setattr("os.replace", fail)
+    with pytest.raises(ToolError, match="could not write"):
+        c.write("a.txt", "one")
+
+
+def test_lines_that_look_like_headers_are_counted():
+    change = Change("a.sql", b"-- one\nx\n", b"++ two\nx\n")
+    assert change.counts() == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [(b"a", b"a\n"), (b"a\n", b"a\r\n"), (b"a", b"\xef\xbb\xbfa")],
+)
+def test_a_change_that_no_line_shows_is_named(before, after):
+    assert Change("a", before, after).diff() == (
+        "(only the line ends, the final newline or the byte order mark change)"
+    )
+
+
+def test_a_lost_final_newline_is_named_beside_other_changes():
+    assert Change("a", b"a\n", b"b").diff().endswith("+b\n(the final newline is removed)")
+    assert Change("a", b"a", b"b\n").diff().endswith("+b\n(the final newline is added)")
+    assert "newline" not in Change("a", None, b"b").diff()
+
+
+def test_clean():
+    assert clean("a\tb\nc\r\x1b") == "a    b\nc\ufffd\ufffd"
+
+
+@pytest.mark.parametrize(("while_asked", "answer"), [(False, YES), (True, YES), (True, NO)])
+def test_an_interrupted_change_is_dropped(changes, monkeypatch, while_asked, answer):
+    c = changes()
+    asked = []
+
+    def approve(change):
+        asked.append(change)
+        c.interrupted.set()
+        return answer
+
+    c.approve = approve
+    monkeypatch.setattr(c.learner, "judge", fail)
+    if not while_asked:
+        c.interrupted.set()
+    with pytest.raises(ToolError, match="interrupted by the user"):
+        c.write("a.txt", "x", [1])
+    assert len(asked) == while_asked
+    assert not c.entries() and not (changes.root / "a.txt").exists()
 
 
 def test_a_diff_cannot_play_tricks_on_the_terminal():
@@ -244,3 +453,15 @@ def test_without_permission_there_are_no_tools_to_change_files(make, tmp_path):
     assert "unknown tool" in result(c)
     assert "read only" in result(c, 4)
     assert "You cannot change files." in fake.sent[0][1].system
+
+
+def test_a_read_only_file_is_left_alone(changes):
+    file = changes.root / "a.txt"
+    file.write_text("old")
+    file.chmod(0o444)
+    if os.access(file, os.W_OK):
+        pytest.skip("this user may write to every file")
+    with pytest.raises(ToolError, match="read-only"):
+        changes().write("a.txt", "new")
+    assert file.read_text() == "old"
+    file.chmod(0o644)

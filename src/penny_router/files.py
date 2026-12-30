@@ -32,7 +32,8 @@ _PATH = {"type": "string", "description": "Path relative to the project folder"}
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "list_files",
-        "description": "List files under a folder, optionally filtered by a glob such as *.py.",
+        "description": "List files under a folder, optionally filtered by a glob such as *.py "
+        "or src/**/*.py.",
         "input_schema": {
             "type": "object",
             "properties": {"path": _PATH, "glob": {"type": "string"}},
@@ -53,7 +54,8 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "search",
-        "description": "Find a literal text (ignoring case) in files. Returns path:line: text.",
+        "description": "Find a literal text (ignoring case) in files, optionally only in those "
+        "matching a glob such as *.py or src/**/*.py. Returns path:line: text.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -133,12 +135,20 @@ class Files:
         if start.is_file():
             yield start
             return
+        # Without a slash the glob is about the name alone, at any depth.
+        wanted = _pattern(glob) if "/" in glob or "\\" in glob else None
         for folder, dirs, names in os.walk(start):
             dirs[:] = sorted(d for d in dirs if d.lower() not in SKIP_DIRS)
             for name in sorted(names):
-                if not fnmatch(name, glob):
-                    continue
                 p = Path(folder, name)
+                if wanted is None:
+                    if not fnmatch(name, glob):
+                        continue
+                elif not (
+                    wanted.fullmatch(self._name(p))
+                    or wanted.fullmatch(p.relative_to(start).as_posix())
+                ):
+                    continue
                 real = p.resolve()
                 if real.is_relative_to(self.root) and self._allowed(p) and self._allowed(real):
                     yield p
@@ -174,9 +184,25 @@ class Files:
         rows = self.lines(path)
         first = max(start, 1)
         last = min(first - 1 + max(1, min(lines, MAX_LINES)), len(rows))
-        body = "\n".join(f"{i}\t{rows[i - 1]}" for i in range(first, last + 1))
-        if len(body) > MAX_CHARS:
-            body = body[:MAX_CHARS] + "\n[cut: text too long, read fewer lines]"
+        shown: list[str] = []
+        size = -1  # no line break before the first line
+        for i in range(first, last + 1):
+            row = f"{i}\t{rows[i - 1]}"
+            size += len(row) + 1
+            if size > MAX_CHARS:  # only whole lines, so that reading on misses nothing
+                if shown:
+                    last = i - 1
+                    shown.append(f"[cut: text too long, continue with start={i}]")
+                else:
+                    last = i
+                    more = f", continue with start={i + 1}" if i < len(rows) else ""
+                    shown = [
+                        row[:MAX_CHARS],
+                        f"[cut: line {i} is too long, this is its start{more}]",
+                    ]
+                break
+            shown.append(row)
+        body = "\n".join(shown)
         return f"{path}: lines {first}-{last} of {len(rows)}\n{body}"
 
     def search(self, text: str, path: str = ".", glob: str = "*") -> str:
