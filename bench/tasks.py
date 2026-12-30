@@ -985,7 +985,7 @@ def version() -> str:
     """Fingerprint of the app and of the benchmark, stored with every result."""
     digest = hashlib.sha256()
     here = Path(__file__).parent
-    bench = [here / f"{name}.py" for name in ("tasks", "hard", "jobs", "live")]
+    bench = [here / f"{name}.py" for name in ("tasks", "hard", "jobs", "live", "longchat")]
     for f in [*sorted((here.parent / "src").rglob("*.py")), *bench]:
         digest.update(f.read_bytes().replace(b"\r\n", b"\n"))
     return digest.hexdigest()[:12]
