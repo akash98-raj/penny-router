@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.1
+
+Found by live tests with a large job ([bigjob](results/bigjob)) and long chats.
+
+Fixed
+- With `twice`, answers in JSON were compared with all their remarks, so they hardly ever agreed and went to
+  dearer models. The coordinator now has to name the fields that must be equal.
+- When the budget or the number of steps ran out, finished work could not be saved. The last reply may now
+  still write files.
+- Shortening a long conversation for the second time crashed.
+- If a budget is too small to read everything, the app now says so.
+
+Changed
+- 10 workers per lane at once instead of 5.
+
+Added
+- `python -m bench.bigjob`: a job on 90 generated documents with known answers.
+
 ## 0.2.0
 
 Added

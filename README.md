@@ -4,6 +4,8 @@ A terminal chat for work on many files. A strong Claude model plans, cheap ones 
 
 **Result, on five generated test jobs, one run each:** with Opus in charge, a job cost 56% less than the same job done by Opus alone ($0.036 against $0.083), with all 42 items right. With Sonnet in charge it cost 55% less than Sonnet alone ($0.021 against $0.048). The saving comes from jobs with many files; **small jobs cost more**, up to twice as much for a single question.
 
+**On a larger job, 90 long documents, one run:** penny with Sonnet in charge got all of about 250 values right for $0.51, against $0.63 for Sonnet alone. With Opus in charge it was also all right, for $0.70; Opus alone had spent $1.14 before its budget stopped it with 13 documents unread. See [the large job](results/bigjob).
+
 **If you can write a script for the job, do that:** Haiku on each file, twice, with a stronger model if the answers differ, also got everything right for $0.009. penny is for requests that are not worth a script.
 
 ![Average cost of a job for each setup](docs/cost.svg)
@@ -142,7 +144,7 @@ penny fits when the request changes every time, covers many files, and needs a s
 - Text hidden in a file can mislead a model. It cannot run commands, but it could propose a bad change, so read the diffs. **Do not use `--yes` or `--run-code` on files you do not trust.** `--run-code` runs Python written by a model on your computer, without a sandbox.
 - Only text files up to 2 MB inside the folder you name, and only UTF-8 files can be changed. Of a very long file (over 200,000 characters, all files of a task together) a worker gets the beginning and is told to read the rest itself; the coordinator is told too. Files that usually hold secrets, such as `.env`, private keys or names containing "secret", are skipped. What the models read is sent to the Anthropic API.
 - `.penny-router` in your home folder keeps the old and new content of changed files, so that they can be restored. Delete `changes.db` to remove them.
-- Chats are not saved. Above 40,000 tokens, older turns are shortened: tool results are dropped, and very long conversations are summed up, which can lose details. Shortening and `--batch` have been tested offline only.
+- Chats are not saved. Above 40,000 tokens, older turns are shortened: tool results are dropped, and very long conversations are summed up, which can lose details. Shortening has been tested live in one conversation; `--batch` in one small job, where it saved about 8% of the total and took 8 minutes.
 - Tested on Windows 11 and Ubuntu, not on macOS.
 
 ## Data and licence

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "penny-router"
-version = "0.2.0"
+version = "0.2.1"
 description = "Terminal chat where a strong model plans and cheaper ones do the work on many files, with checked answers and an optional budget"
 readme = "README.md"
 license = "MIT"
