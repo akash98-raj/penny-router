@@ -2,7 +2,7 @@
 
 A terminal chat for work on many files. A strong Claude model plans, cheap ones do the reading and writing, and every checked answer teaches the router which model is good enough.
 
-**Result, on generated test jobs:** with Opus in charge, a job cost 56% less than the same job done by Opus alone ($0.036 against $0.083), with all 42 items right. With Sonnet in charge it cost 55% less than Sonnet alone ($0.021 against $0.048). The saving comes from jobs with many files; **small jobs cost more**, up to twice as much for a single question.
+**Result, on five generated test jobs, one run each:** with Opus in charge, a job cost 56% less than the same job done by Opus alone ($0.036 against $0.083), with all 42 items right. With Sonnet in charge it cost 55% less than Sonnet alone ($0.021 against $0.048). The saving comes from jobs with many files; **small jobs cost more**, up to twice as much for a single question.
 
 **If you can write a script for the job, do that:** Haiku on each file, twice, with a stronger model if the answers differ, also got everything right for $0.009. penny is for requests that are not worth a script.
 
@@ -60,7 +60,7 @@ On Linux or macOS, activate with `source .venv/bin/activate` and use `cp`. Then 
 | What the router has learned | `penny learned` |
 | Tests and lint, no key needed | `pytest` and `ruff check .` |
 
-**There is no spending limit unless you set one** with `--budget 0.50`. The cost is shown after every answer. In the chat, `/undo` takes back the latest file change, `/bad TASK` marks an answer as wrong, and `/cost` shows the spending per model.
+**There is no spending limit unless you set one** with `--budget 0.50`. The cost is shown after every answer. In the chat, Ctrl+C stops an answer, `/undo` takes back the latest file change or, with a path, the latest one to that file, `/bad TASK` marks an answer as wrong, `/cost` shows the spending per model, and `/clear` forgets the conversation, which saves tokens when you change the subject. For large jobs that can wait, `--batch` halves the price of the workers.
 
 ## How it works
 
@@ -88,7 +88,7 @@ flowchart LR
 
 ## Results
 
-Measured on 30 December 2026 with real API calls. Five kinds of job with generated data and known answers, **one run of each**. The app was fixed before the run, and the data had not been used before.
+Measured on 30 December 2026 with real API calls. Five kinds of job with generated data and known answers, **one run of each**. The app was fixed before the run, and the data had not been used before. Bugs found in a later review have been fixed since, without measuring again; the fixes change what workers are sent (long files arrive whole, and one-call tasks no longer pay for caching), so new runs will differ a little.
 
 | | cost per job | vs Opus alone | items right | median time |
 | --- | ---: | ---: | ---: | ---: |
@@ -112,6 +112,8 @@ Cost by kind of job:
 - **Quality.** All setups were nearly perfect, so these jobs cannot show a difference in quality. Haiku alone was less reliable in the earlier runs: in the first one, two of its three log jobs had errors.
 - **Repeatability.** The version before this one, on other data and with two runs of most jobs, cost 54% less than Opus alone. With Sonnet in charge, single log jobs cost between $0.033 and $0.164 there.
 - **Test settings.** The jobs ran with `--run-code`, which is off by default, and read only. Two answers of the script were first graded wrong because they were in bold; this was corrected after the run.
+
+**A long mixed conversation** (24 turns, one run): every answer was right in every setup, including questions with false premises, but **penny did not save money**. The files were short: with Opus in charge it cost a third more than Opus alone over the 15 turns that it finished before the API credit ran out, and with Sonnet about the same as Sonnet alone. See [longchat](results/longchat).
 
 **Does learning save money?** So far this is only shown in a simulation with invented models: over 2,000 tasks it cost 9% less than following the coordinator's choices on easy work, and 2% less on hard work. On easy work, always starting with the cheapest model was as good or slightly better. The live runs were too short to show an effect.
 
@@ -138,9 +140,10 @@ penny fits when the request changes every time, covers many files, and needs a s
 - "Check passed" is not a guarantee. A form check says nothing about the content, and two attempts can make the same mistake.
 - Costs come from the price list in [catalog.py](src/penny_router/catalog.py), read on 30 December 2026. Set a spending limit on the API key as well.
 - Text hidden in a file can mislead a model. It cannot run commands, but it could propose a bad change, so read the diffs. **Do not use `--yes` or `--run-code` on files you do not trust.** `--run-code` runs Python written by a model on your computer, without a sandbox.
-- Only text files up to 2 MB inside the folder you name. Files that usually hold secrets, such as `.env`, private keys or names containing "secret", are skipped. What the models read is sent to the Anthropic API.
+- Only text files up to 2 MB inside the folder you name, and only UTF-8 files can be changed. Of a very long file (over 200,000 characters, all files of a task together) a worker gets the beginning and is told to read the rest itself; the coordinator is told too. Files that usually hold secrets, such as `.env`, private keys or names containing "secret", are skipped. What the models read is sent to the Anthropic API.
 - `.penny-router` in your home folder keeps the old and new content of changed files, so that they can be restored. Delete `changes.db` to remove them.
-- Chats are not saved. Tested on Windows 11 and Ubuntu, not on macOS.
+- Chats are not saved. Above 40,000 tokens, older turns are shortened: tool results are dropped, and very long conversations are summed up, which can lose details. Shortening and `--batch` have been tested offline only.
+- Tested on Windows 11 and Ubuntu, not on macOS.
 
 ## Data and licence
 
