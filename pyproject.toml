@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "penny-router"
+version = "0.1.0"
+description = "Terminal chat where a strong model plans and cheaper models do the bulk work, under a hard budget"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Akash Sudarshan Raju" }]
+requires-python = ">=3.12"
+dependencies = ["anthropic>=2.25,<3"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[project.scripts]
+penny = "penny_router.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/penny_router"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
