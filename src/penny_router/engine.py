@@ -2,11 +2,13 @@
 
 import asyncio
 import math
+import re
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import PurePath
+from posixpath import normpath
 from typing import Any
 
 from .backend import Backend, CallFailed, Reply, Request
@@ -19,7 +21,11 @@ from .lanes import Lanes, NoModel
 from .learn import FIRST, REPAIR, TAKEOVER, Learner, Step
 
 ATTEMPTS = 5
+PARTIAL = "partial"  # accepted, but the worker did not see all of the attached files
+# The first line of what read_file returns.
+SHOWN = re.compile(r"(.*): lines (\d+)-(\d+) of \d+(?:\n|$)")
 WORKER_TURNS = 8
+ATTACH_CHARS = 200_000  # for all files of a task: Haiku costs five times more above 100k tokens
 WORKER_SYSTEM = (
     "You are a worker handling one task for a coordinator who sees only your final message. "
     "Do exactly the task. Return the result in the requested format, or as briefly as possible, "
@@ -48,11 +54,12 @@ class Result:
     ok: bool
     text: str
     why: str = ""
-    outcome: str = ""  # passed, failed, unchecked, or empty if no model answered
+    outcome: str = ""  # passed, failed, unchecked, partial, or empty if no model answered
     tried: list[Model] = field(default_factory=list)
     cost: Decimal = Decimal(0)
     level: int = 0  # rejected attempts before the last one
     row: int = 0  # of the last attempt in the history
+    note: str = ""  # what of the attached files was not in the prompt
 
     @property
     def model(self) -> str:
@@ -69,6 +76,7 @@ class _Attempt:
     cost: Decimal = Decimal(0)  # everything
     own: Decimal = Decimal(0)  # only the answer itself, not calls lost to outages
     seconds: float = 0.0
+    read: dict[str, set[int]] = field(default_factory=dict)  # lines fetched with read_file
 
 
 def tier_above(model: Model, usable: Iterable[Model]) -> str | None:
@@ -76,6 +84,33 @@ def tier_above(model: Model, usable: Iterable[Model]) -> str | None:
     tiers = {m.tier for m in usable}
     higher = TIERS[TIERS.index(model.tier) + 1 : TIERS.index("top")]
     return next((t for t in higher if t in tiers), None)
+
+
+def _unread(missing: dict[str, tuple[int, int]], reads: list[dict[str, set[int]]]) -> str:
+    """Which attached files some attempt did not see completely, in words."""
+    notes = []
+    for name, (first, last) in missing.items():
+        rest = set(range(first, last + 1))
+        seen = [r.get(name, set()) & rest for r in reads] or [set()]
+        if got := min(len(s) for s in seen):
+            if got == len(rest):
+                continue
+            notes.append(f"{name}: only {first - 1 + got} of {last} lines were read by a worker")
+        else:
+            part = f"lines 1-{first - 1}" if first > 1 else "the beginning of line 1"
+            notes.append(f"{name}: only {part} of {last} was read")
+    return "; ".join(notes)
+
+
+def _room(sizes: list[int], total: int) -> list[int]:
+    """Share `total` between files: small ones whole, the rest in equal parts."""
+    out = [0] * len(sizes)
+    for left, i in zip(
+        range(len(sizes), 0, -1), sorted(range(len(sizes)), key=sizes.__getitem__), strict=True
+    ):
+        out[i] = min(sizes[i], total // left)
+        total -= out[i]
+    return out
 
 
 def tool_results(reply: Reply, run: Callable[[str, dict[str, Any]], str]) -> list[dict[str, Any]]:
@@ -185,12 +220,37 @@ class Engine:
                 await asyncio.sleep(pause)
         raise AssertionError("unreachable")
 
-    def _prompt(self, task: Task) -> str:
-        parts = [task.prompt]
-        for name in task.files:
-            parts.append(f'<file path="{PurePath(name).as_posix()}">\n'
-                         f"{self.files.run('read_file', {'path': name})}\n</file>")  # fmt: skip
-        return "\n\n".join(parts)
+    def _prompt(self, task: Task) -> tuple[str, dict[str, tuple[int, int]]]:
+        """(prompt, what was left out: file to the first and last line missing). Files are attached
+        whole, not through read_file, which stops early: a worker must not take a part of a file
+        for all of it."""
+        parts, missing = [task.prompt], {}
+        texts = [[f"{i}\t{row}" for i, row in enumerate(self.files.lines(name), 1)]
+                 for name in task.files]  # fmt: skip
+        room = _room([sum(len(r) + 1 for r in rows) for rows in texts], ATTACH_CHARS)
+        for name, rows, limit in zip(task.files, texts, room, strict=True):
+            last = size = 0
+            for row in rows:
+                size += len(row) + 1
+                if size > limit:
+                    break
+                last += 1
+            body = rows[:last] or [r[:limit] for r in rows[:1]]  # better a beginning than nothing
+            parts.append(
+                f'<file path="{PurePath(name).as_posix()}">\n'
+                f"{name}: lines {min(1, last)}-{last} of {len(rows)}\n" + "\n".join(body)
+                + "\n</file>"
+            )  # fmt: skip
+            if last < len(rows):
+                missing[normpath(PurePath(name).as_posix())] = (last + 1, len(rows))
+                part = f"lines 1-{last}" if last else "the beginning of line 1"
+                parts.append(
+                    f"[{name} is too long to be all here: only {part} of {len(rows)} is "
+                    f"included above. If the task needs the whole file, read the rest with "
+                    f"read_file from start={last + 1}. If you did not read everything, your answer "
+                    "must say so.]"
+                )
+        return "\n\n".join(parts), missing
 
     async def work(self, task: Task, mode: str, keep: Decimal = Decimal(0)) -> Result:
         """Run one task, moving up a tier when the answer is unusable or fails its check.
@@ -198,12 +258,18 @@ class Engine:
         Failures come back as a Result, never as an exception.
         """
         try:
-            prompt = self._prompt(task)
+            prompt, missing = self._prompt(task)
         except ToolError as e:
             return Result(task.id, False, str(e))
+        except OSError as e:
+            return Result(task.id, False, f"could not read: {e.strerror}")
+        # A cache write costs 25% extra and pays off only if a tool call makes the worker send
+        # the same input again. With every file complete in the prompt, that is unlikely.
+        cache = not task.files or bool(missing)
         if task.check:
             prompt += f"\n\nYour answer is checked by a program. {task.check.rule}."
         result = Result(task.id, False, "")
+        result.note = _unread(missing, [])
         if mode == "all" and task.level:
             mode = "cheap"  # a repeated task must not land on a weaker model
         learning = mode == "learn" and (task.check or task.twice) and task.model is None
@@ -222,7 +288,7 @@ class Engine:
             if step.model:
                 tier = step.model.tier
             tries = await asyncio.gather(*(
-                self._attempt(task, tier, mode, prompt + advice, keep, step.model, pinned)
+                self._attempt(task, tier, mode, prompt + advice, keep, cache, step.model, pinned)
                 for _ in range(2 if task.twice and not seen else 1)
             ))  # fmt: skip
             a = next((t for t in tries if t.stopped), None) or next(
@@ -257,6 +323,9 @@ class Engine:
                 if disputed:
                     problem = "independent attempts gave different answers"
             outcome = FAILED if problem else PASSED if checker != "none" else UNCHECKED
+            result.note = _unread(missing, [t.read for t in tries])
+            if result.note and outcome == PASSED:  # two attempts can agree on the same part
+                outcome = UNCHECKED
             for m in sorted({t.model for t in tries if t.model}, key=lambda m: m == a.model):
                 own = float(sum(t.own for t in tries if t.model == m))
                 # If its lane was full, another model stepped in: that is no repair of its own.
@@ -271,6 +340,8 @@ class Engine:
             result.level = level
             result.ok, result.text = not problem, a.text
             result.outcome, result.why = outcome, problem or ""
+            if result.note and result.ok:
+                result.outcome = PARTIAL
             if (
                 disputed
                 and not voted
@@ -316,6 +387,7 @@ class Engine:
         mode: str,
         prompt: str,
         keep: Decimal,
+        cache: bool,
         first: Model | None = None,
         pinned: Model | None = None,
     ) -> _Attempt:
@@ -329,7 +401,7 @@ class Engine:
                 try:
                     out.model = model
                     out.text, out.problem = await self._converse(
-                        model, prompt, keep, out, task.effort
+                        model, prompt, keep, out, task.effort, cache
                     )
                     if not out.problem and task.check:
                         out.problem = await self._check(task.check, out.text)
@@ -364,12 +436,13 @@ class Engine:
                 return f"the check could not read the answer: {e!r:.200}"
 
     async def _converse(
-        self, model: Model, prompt: str, keep: Decimal, out: _Attempt, effort: str
+        self, model: Model, prompt: str, keep: Decimal, out: _Attempt, effort: str, cache: bool
     ) -> tuple[str, str]:
         """(answer, what is wrong with it). Adds the cost to `out` as it goes."""
         messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
         for _ in range(WORKER_TURNS):
-            req = Request(WORKER_SYSTEM, messages, TOOLS, effort=effort, cache=True)
+            req = Request(WORKER_SYSTEM, messages, TOOLS, effort=effort, cache=cache)
+            cache = True  # there was a tool call, so more are likely
             reply, cost = await self.once(model, req, "worker", keep)
             out.cost += cost
             out.own += cost
@@ -380,6 +453,11 @@ class Engine:
                 return "", "the model declined this task"
             # In a thread: a search through many files must not stall the other workers.
             results = await asyncio.to_thread(tool_results, reply, self.files.run)
+            for r in results:
+                if m := SHOWN.match(r["content"]):
+                    name = normpath(m[1].replace("\\", "/"))
+                    cut = "is too long, this is its start" in r["content"][-100:]
+                    out.read.setdefault(name, set()).update(range(int(m[2]), int(m[3]) + (not cut)))
             if not results:
                 if reply.stop_reason == "max_tokens":
                     return reply.text, "cut off by the output limit"

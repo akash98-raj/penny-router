@@ -1,11 +1,12 @@
 import asyncio
+import hashlib
 import json
 from collections import Counter
 from decimal import Decimal
 
 import pytest
 
-from penny_router.backend import Reply
+from penny_router.backend import CallFailed, Reply
 from penny_router.budget import Ledger
 from penny_router.catalog import Usage
 from penny_router.engine import Engine
@@ -69,3 +70,37 @@ def make(tmp_path):
         )
 
     return _make
+
+
+class BindingBackend(FakeBackend):
+    """Like the API with current models: every reply starts with a thinking block that is only
+    valid after exactly the system prompt, tools and messages it was produced after."""
+
+    @staticmethod
+    def _signature(req, before):
+        said = [
+            (
+                m["role"],
+                [b for b in m["content"] if b["type"] != "thinking"]
+                if isinstance(m["content"], list)
+                else [{"type": "text", "text": m["content"]}],
+            )
+            for m in before
+        ]
+        return hashlib.sha256(json.dumps([req.system, req.tools, said]).encode()).hexdigest()
+
+    async def send(self, model, req, on_text=None):
+        for i, m in enumerate(req.messages):
+            for b in m["content"] if isinstance(m["content"], list) else ():
+                if b["type"] == "thinking" and b["signature"] != self._signature(
+                    req, req.messages[:i]
+                ):
+                    raise CallFailed(f"thinking in message {i} is bound elsewhere", "fatal")
+        reply = await super().send(model, req, on_text)
+        block = {
+            "type": "thinking",
+            "thinking": "",
+            "signature": self._signature(req, req.messages),
+        }
+        reply.content = [block, *reply.content]
+        return reply

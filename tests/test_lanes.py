@@ -113,10 +113,10 @@ def test_bad_endings_are_failures(make, reply):
 def test_unreadable_attachment_is_a_failed_task(make, monkeypatch):
     engine = make()
 
-    def denied(**_):
+    def denied(_):
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(engine.files, "read_file", denied)
+    monkeypatch.setattr(engine.files, "lines", denied)
     r = run(engine.work(Task("a", "p", files=["x"]), "cheap"))
     assert not r.ok
     assert "Permission denied" in r.text

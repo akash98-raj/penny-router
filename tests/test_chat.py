@@ -212,8 +212,11 @@ def test_a_small_budget_still_lets_cheap_workers_run(make):
 def test_the_last_reply_is_announced_as_the_last(make, cap):
     """Seen live: the final reply was "I'll check ..." because nothing said it was final."""
 
+    last = []  # as sent: the note is removed from the conversation afterwards
+
     def answer(m, r):
         if r.final:
+            last.extend(r.messages[-1]["content"])
             return say("answer")
         step = call("search", {"text": "x"})
         step.usage = Usage(0, 300, 5_000)
@@ -223,5 +226,5 @@ def test_the_last_reply_is_announced_as_the_last(make, cap):
     chat = Chat(make(fake, cap), find("opus"), solo=True)
     assert run(chat.ask("go")) == "answer"
     assert fake.sent[-1][1].final
-    notes = [b for b in chat.messages[-2]["content"] if "one more reply" in b.get("text", "")]
+    notes = [b for b in last if "one more reply" in b.get("text", "")]
     assert len(notes) == 1

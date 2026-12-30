@@ -4,18 +4,21 @@ import argparse
 import asyncio
 import io
 import os
+import re
+import signal
 import sqlite3
 import sys
 import time
+from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
 from importlib.metadata import version
 from pathlib import Path
 
-from .backend import AnthropicBackend, CallFailed
+from .backend import AnthropicBackend, Backend, CallFailed
 from .budget import NO_CAP, BudgetExceeded, Ledger
 from .catalog import MODELS, find
-from .changes import ALL, AUTO, NO, YES, Change, Changes
-from .chat import Chat
+from .changes import ALL, AUTO, NO, YES, Change, Changes, clean
+from .chat import MAX_FILES, Chat
 from .engine import Engine, Result
 from .files import Files, ToolError
 from .history import History
@@ -30,11 +33,18 @@ CHANGES = HOME / "changes.db"
 HELP = """/model NAME     switch the coordinator (see: penny models)
 /fanout MODE    learn, cheap, auto or all
 /solo           turn delegation off or on
-/undo           take back the latest change to a file
+/undo [FILE]    take back the latest change, or the latest one to this file
 /budget AMOUNT  stop at this spending from now on, or: /budget off
 /cost           show what was spent
+/clear          forget the conversation: saves tokens when you change the subject
 /bad TASK       a worker's answer was wrong: the router learns from it
-/quit"""
+/quit
+
+Ctrl+C stops an answer, a second one ends penny."""
+
+# Control characters could retitle the window, move the cursor or reorder the text. Unlike `clean`,
+# this keeps everything that is normal in an answer, such as tabs and joined emoji.
+UNSAFE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 
 def dollars(text: str) -> Decimal:
@@ -63,13 +73,21 @@ def api_key() -> str:
     return key
 
 
+def show(text: str) -> None:
+    print(UNSAFE.sub("", text), end="", flush=True)
+
+
 def note(text: str) -> None:
-    print(f"  · {text}", file=sys.stderr, flush=True)
+    print(f"  · {UNSAFE.sub('', text)}", file=sys.stderr, flush=True)
 
 
 def show_result(r: Result) -> None:
     route = " > ".join(m.alias for m in r.tried) or "not started"
-    state = {"passed": "check passed", "unchecked": "not checked"}.get(r.outcome, "")
+    state = {
+        "passed": "check passed",
+        "unchecked": "not checked",
+        "partial": "only partly read",
+    }.get(r.outcome, "")
     note(f"{r.id}: {route} ${r.cost:.4f} {state if r.ok else f'FAILED {r.why[:200]}'}")
 
 
@@ -93,18 +111,24 @@ def cost_report(ledger: Ledger) -> str:
     return "\n".join(rows)
 
 
-def ask(change: Change) -> str:
-    """Show a change and wait for the user's decision."""
+def ask(change: Change, stopped: Callable[[], bool] = lambda: False) -> str:
+    """Show a change and wait for the user's decision. Runs in a thread, so after Ctrl+C it is
+    still here: `stopped` tells it to give up."""
     added, removed = change.counts()
     what = "new file" if change.before is None else "change"
-    print(f"\n\n{what}: {change.path} (+{added} -{removed})\n{change.diff()}")
+    print(f"\n\n{what}: {clean(change.path)} (+{added} -{removed})\n{change.diff()}")
     if not sys.stdin.isatty():
         note("declined, as nobody can be asked here: use --yes to allow changes")
         return NO
     while True:
         try:
             answer = input("apply? [y]es, [n]o, [a]ll from now on> ").strip().lower()
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
+            answer = "no"
+            time.sleep(0.2)
+        if not answer:  # on Windows, Ctrl+C also ends the input, a moment before it is noticed
+            time.sleep(0.2)
+        if stopped():
             return NO
         for word in (YES, NO, ALL):
             if answer and word.startswith(answer):
@@ -119,8 +143,17 @@ def announce(change: Change) -> str:
 
 
 async def build(args: argparse.Namespace) -> Engine:
-    backend = AnthropicBackend(api_key())
-    lanes = Lanes(await backend.available(), args.per_lane)
+    backend: Backend = AnthropicBackend(api_key())
+    per_lane = args.per_lane
+    if getattr(args, "batch", False):
+        from .batch import BatchBackend
+
+        backend, per_lane = BatchBackend(backend, log=note), MAX_FILES  # all in one batch
+    # The folder keeps copies of changed files, perhaps the API key: nobody else should read it.
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        HOME.chmod(0o700)
+    lanes = Lanes(await backend.available(), per_lane)
     return Engine(
         backend,
         Ledger(args.budget),
@@ -131,14 +164,54 @@ async def build(args: argparse.Namespace) -> Engine:
     )
 
 
-async def turn(chat: Chat, text: str) -> bool:
+class Leave(Exception):
+    """Ctrl+C was pressed twice."""
+
+
+async def turn(chat: Chat, text: str) -> int:
+    """Answer one message and return an exit code. Ctrl+C ends only the answer."""
+    job = asyncio.create_task(chat.ask(text))
+    loop = asyncio.get_running_loop()
+    pressed = 0
+
+    def stop(*_: object) -> None:
+        nonlocal pressed
+        pressed += 1
+        if chat.changes:  # at once: a thread may be about to write
+            chat.changes.interrupted.set()
+        loop.call_soon_threadsafe(job.cancel)
+        if pressed == 1:  # not printed here, as this may interrupt another print
+            loop.call_soon_threadsafe(note, "stopping; if a question is open, press Enter")
+
+    before = signal.signal(signal.SIGINT, stop)
     try:
-        await chat.ask(text)
+        await job
         print(flush=True)  # before the cost table, which goes to stderr
-        return True
-    except (BudgetExceeded, CallFailed, ToolError) as e:
-        print(f"\nStopped: {e}")
-        return False
+        return 0
+    except (BudgetExceeded, CallFailed, ToolError, sqlite3.Error) as e:
+        print(f"\nStopped: {UNSAFE.sub('', str(e))}")
+        return 1
+    except asyncio.CancelledError:
+        if not pressed:
+            raise
+        print("\nStopped.")
+        if pressed > 1:
+            raise Leave from None
+        return 130
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+def read_line() -> str | None:
+    """The user's next message, None at the end. Nothing else runs meanwhile, so this needs no
+    thread, which Ctrl+C could not end."""
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        return input("\nyou> ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    finally:
+        signal.signal(signal.SIGINT, before)
 
 
 async def command(chat: Chat, line: str) -> None:
@@ -159,7 +232,7 @@ async def command(chat: Chat, line: str) -> None:
         print(f"spent {spending(ledger)}")
     elif name == "/undo":
         if chat.changes:
-            print(chat.changes.undo())
+            print(chat.changes.undo(value or None))
         else:
             print("files are read only in this session")
     elif name == "/bad":
@@ -169,6 +242,9 @@ async def command(chat: Chat, line: str) -> None:
         else:
             chat.engine.learner.judge(result.row, False)
             print(f"noted: {result.model} was wrong on {value}")
+    elif name == "/clear":
+        chat.clear()
+        print("conversation forgotten; files and spending stay as they are")
     elif name == "/cost":
         print(cost_report(ledger))
     elif name == "/help":
@@ -182,9 +258,14 @@ async def talk(args: argparse.Namespace) -> int:
     if args.command == "run" and not args.prompt.strip():
         sys.exit("the question is empty")
     engine = await build(args)
-    changes = None
+    changes: Changes | None = None
+
+    def approve(change: Change) -> str:
+        if args.yes:
+            return announce(change)
+        return ask(change, lambda: changes is not None and changes.interrupted.is_set())
+
     if not args.read_only:
-        approve = announce if args.yes else ask
         changes = Changes(engine.files, engine.learner, approve, CHANGES)
     chat = Chat(
         engine,
@@ -194,30 +275,29 @@ async def talk(args: argparse.Namespace) -> int:
         args.run_code,
         args.effort,
         changes,
-        lambda t: print(t, end="", flush=True),
+        show,
         show_result,
     )
-    if args.command == "run":
-        ok = await turn(chat, args.prompt)
-        print(cost_report(engine.ledger), file=sys.stderr)
-        return 0 if ok else 1
+    one = args.command == "run"
+    try:
+        return await turn(chat, args.prompt) if one else await converse(chat)
+    except Leave:
+        return 130
+    finally:  # also after Ctrl+C
+        print(cost_report(engine.ledger), file=sys.stderr if one else sys.stdout)
+
+
+async def converse(chat: Chat) -> int:
     print(f"{chat.model.alias} coordinates, fan-out {chat.mode}. /help shows the commands")
-    while True:
-        try:
-            line = (await asyncio.to_thread(input, "\nyou> ")).strip()
-        except EOFError:
-            break
-        if line in ("/quit", "/exit"):
-            break
+    while (line := read_line()) not in (None, "/quit", "/exit"):
         if line.startswith("/"):
             try:
                 await command(chat, line)
-            except (KeyError, argparse.ArgumentTypeError, ToolError) as e:
+            except (KeyError, argparse.ArgumentTypeError, ToolError, sqlite3.Error) as e:
                 print(e.args[0])
         elif line:
             await turn(chat, line)
-            note(spending(engine.ledger))
-    print(cost_report(engine.ledger))
+            note(spending(chat.engine.ledger))
     return 0
 
 
@@ -337,6 +417,8 @@ def parser() -> argparse.ArgumentParser:
         c.add_argument("--effort", choices=("low", "medium", "high"), default="medium",
                        help="how much the coordinator thinks")  # fmt: skip
         c.add_argument("--solo", action="store_true", help="never delegate")
+        c.add_argument("--batch", action="store_true",
+                       help="workers at half price, but it can take an hour or more")  # fmt: skip
         c.add_argument("--read-only", action="store_true", help="never change files")
         c.add_argument("--yes", action="store_true", help="change files without asking")
         c.add_argument("--run-code", action="store_true",
