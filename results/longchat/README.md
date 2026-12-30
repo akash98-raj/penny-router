@@ -18,5 +18,8 @@ of each setup, so this shows what can happen, not an average.
 - penny with Opus in charge stopped at turn 16 because the API credit was used up.
 - `shortened_failed.jsonl`: the same conversation with shortening forced at 5,000 tokens. It stopped at
   turn 6 with an API error, because thinking blocks were sent back after the text before them had been
-  changed. This is fixed and tested offline, but was not yet repeated with the API.
+  changed. After that fix a repeat crashed at turn 9, when old turns were shortened a second time.
+  `shortened.jsonl` is the run after both fixes: 24/24 right, both rules kept in every reply, $0.202. It
+  costs more than without shortening ($0.114), because shortening at almost every turn makes the prompt
+  cache useless. The normal threshold of 40,000 tokens avoids that.
 - The app was changed after these runs (the fix above), so its fingerprint differs.
