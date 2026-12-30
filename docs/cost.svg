@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 340" role="img" aria-label="Average cost per job and share of right items for 6 setups">
+<style>
+  text { font: 14px system-ui, sans-serif; fill: #191919 }
+  .title { font-size: 17px; font-weight: 600 } .soft { fill: #666666; font-size: 12.5px }
+  .bg { fill: #ffffff } .axis { stroke: #e7e7e7 } .ours { fill: #257de0 } .other { fill: #b4b4b4 }
+</style>
+<rect class="bg" width="760" height="340"/>
+<text class="title" x="16" y="28">Average cost of a job, in US dollars</text>
+<text class="soft" x="16" y="48">5 kinds of job, 1 run of each, new generated data with known answers</text>
+<text class="soft" x="286" y="70" text-anchor="end">items right</text>
+<text x="16" y="93">Haiku alone</text>
+<text class="soft" x="286" y="93" text-anchor="end">97.6%</text>
+<path class="other" d="M300 78h9.2q4 0 4 4v12q0 4 -4 4h-9.2z"/>
+<text x="321.2" y="93">$0.003</text>
+<text x="16" y="131">fixed script, Haiku twice</text>
+<text class="soft" x="286" y="131" text-anchor="end">100.0%</text>
+<path class="other" d="M300 116h32.2q4 0 4 4v12q0 4 -4 4h-32.2z"/>
+<text x="344.2" y="131">$0.009</text>
+<text x="16" y="169">penny, Sonnet in charge</text>
+<text class="soft" x="286" y="169" text-anchor="end">100.0%</text>
+<path class="ours" d="M300 154h81.5q4 0 4 4v12q0 4 -4 4h-81.5z"/>
+<text x="393.5" y="169">$0.021</text>
+<text x="16" y="207">penny, Opus in charge</text>
+<text class="soft" x="286" y="207" text-anchor="end">100.0%</text>
+<path class="ours" d="M300 192h140.5q4 0 4 4v12q0 4 -4 4h-140.5z"/>
+<text x="452.5" y="207">$0.036</text>
+<text x="16" y="245">Sonnet alone</text>
+<text class="soft" x="286" y="245" text-anchor="end">100.0%</text>
+<path class="other" d="M300 230h186.0q4 0 4 4v12q0 4 -4 4h-186.0z"/>
+<text x="498.0" y="245">$0.048</text>
+<text x="16" y="283">Opus alone</text>
+<text class="soft" x="286" y="283" text-anchor="end">100.0%</text>
+<path class="other" d="M300 268h326.0q4 0 4 4v12q0 4 -4 4h-326.0z"/>
+<text x="638.0" y="283">$0.083</text>
+<path class="axis" d="M300 72V310"/></svg>
